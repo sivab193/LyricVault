@@ -10,6 +10,7 @@ import androidx.room.Relation
 object BlockType {
     const val TEXT = "TEXT"
     const val AUDIO = "AUDIO"
+    const val IMAGE = "IMAGE"
 }
 
 @Entity(tableName = "idea_notes")
@@ -43,7 +44,14 @@ data class IdeaBlockEntity(
     val textContent: String = "",
     val audioFilePath: String? = null,
     val audioDurationMs: Long = 0L,
-    val createdAt: Long = System.currentTimeMillis()
+    val imageFilePath: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    /**
+     * Per-clip opt-in for cloud transcription (audio blocks in ideas
+     * only): false by default; the editor's per-audio toggle sets it.
+     * Only clips with this on are queued for transcription on save.
+     */
+    val transcriptionEnabled: Boolean = false
 )
 
 @Entity(tableName = "songs")
@@ -59,6 +67,38 @@ data class SongEntity(
     val customInstruction: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * One audio clip attached to a song. Songs keep a single lyrics text, but
+ * audio lives in blocks below it — each with its own small label, mirroring
+ * how idea notes hold audio blocks.
+ *
+ * [sourceIdeaId] is set when the clip was brought in from a vault idea. The
+ * audio file is a copy owned by the song (idea files are deleted with the
+ * idea), so this is only a link for "go to the idea" and may go stale.
+ */
+@Entity(
+    tableName = "song_audio_blocks",
+    foreignKeys = [
+        ForeignKey(
+            entity = SongEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["songId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["songId"])]
+)
+data class SongAudioBlockEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val songId: Long,
+    val orderIndex: Int,
+    val label: String = "",
+    val audioFilePath: String,
+    val audioDurationMs: Long = 0L,
+    val sourceIdeaId: Long? = null,
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 @Entity(
@@ -136,6 +176,9 @@ data class IdeaNoteWithDetails(
     val audioBlockCount: Int
         get() = blocks.count { it.blockType == BlockType.AUDIO }
 
+    val imageBlockCount: Int
+        get() = blocks.count { it.blockType == BlockType.IMAGE }
+
     val totalAudioDurationMs: Long
         get() = blocks.filter { it.blockType == BlockType.AUDIO }.sumOf { it.audioDurationMs }
 
@@ -171,7 +214,18 @@ data class IdeaNoteWithDetails(
                 ?.textContent
                 ?.trim()
             if (!firstAudioLabel.isNullOrBlank()) return firstAudioLabel
-            return if (audioBlockCount > 0) "Voice Melody Idea" else "Untitled Spark"
+            val firstImageLabel = orderedBlocks
+                .firstOrNull { it.blockType == BlockType.IMAGE && it.textContent.isNotBlank() }
+                ?.textContent
+                ?.trim()
+            if (!firstImageLabel.isNullOrBlank()) return firstImageLabel
+            return if (audioBlockCount > 0) {
+                "Voice Melody Idea"
+            } else if (imageBlockCount > 0) {
+                "Image Idea"
+            } else {
+                "Untitled Spark"
+            }
         }
 
     val tagList: List<String>

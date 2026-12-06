@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.widget.Toast
 import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -22,11 +23,14 @@ import com.example.ai.DeviceTiers
 import com.example.ai.GeminiClient
 import com.example.ai.ModelCatalog
 import com.example.ai.ModelDownloadWorker
+import com.example.ai.TranscriptionWorker
 import com.example.ai.ModelStore
+import com.example.data.local.BlockType
 import com.example.data.local.IdeaBlockEntity
 import com.example.data.local.IdeaNoteEntity
 import com.example.data.local.IdeaNoteWithDetails
 import com.example.data.local.LyricVaultDatabase
+import com.example.data.local.SongAudioBlockEntity
 import com.example.data.local.SongEntity
 import com.example.data.repository.BackupSummary
 import com.example.data.repository.LyricVaultRepository
@@ -40,7 +44,9 @@ import com.example.domain.matching.MatchMode
 import com.example.domain.matching.SplitMatchResult
 import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,12 +60,16 @@ enum class VaultFilter {
     ALL,
     UNUSED,
     USED,
-    WITH_AUDIO
+    WITH_AUDIO,
+    HAS_IMAGES
 }
 
 sealed interface BackupOperationState {
     data object Idle : BackupOperationState
-    data object Working : BackupOperationState
+    data class Working(
+        val message: String = "Processing local vault file...",
+        val fraction: Float? = null
+    ) : BackupOperationState
     data class Success(val message: String) : BackupOperationState
     data class Error(val message: String) : BackupOperationState
 }
@@ -98,6 +108,9 @@ data class AiUiState(
     val geminiModel: String = GeminiClient.DEFAULT_LLM_MODEL,
     val customInstruction: String = "",
     val hasGeminiKey: Boolean = false,
+    val transcriptionEnabled: Boolean = false,
+    val transcriptionProvider: String = "groq",
+    val hasGroqKey: Boolean = false,
     val keyStorageEncrypted: Boolean = true,
     val downloads: Map<String, AiDownloadState> = emptyMap(),
     val embeddedCount: Int = 0,
@@ -131,6 +144,23 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
         )
     )
     val aiUiState: StateFlow<AiUiState> = _aiUiState.asStateFlow()
+
+    /**
+     * True while background work is queued or running — drives the
+     * small corner indicator in the app shell. Standing rule: every
+     * background job added to this app feeds into this signal so the
+     * user can always see that something is running.
+     */
+    val backgroundWorkActive: StateFlow<Boolean> =
+        WorkManager.getInstance(application)
+            .getWorkInfosByTagFlow(TranscriptionWorker.TAG)
+            .map { infos ->
+                infos.any {
+                    it.state == WorkInfo.State.ENQUEUED ||
+                        it.state == WorkInfo.State.RUNNING
+                }
+            }
+            .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     private val _explanations = MutableStateFlow<Map<Long, ExplanationState>>(emptyMap())
     val explanations: StateFlow<Map<Long, ExplanationState>> = _explanations.asStateFlow()
@@ -178,6 +208,7 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
                 VaultFilter.UNUSED -> detail.idea.usedCount == 0
                 VaultFilter.USED -> detail.idea.usedCount > 0
                 VaultFilter.WITH_AUDIO -> detail.audioBlockCount > 0
+                VaultFilter.HAS_IMAGES -> detail.imageBlockCount > 0
             }
             val passesQuery = if (trimmed.isEmpty()) {
                 true
@@ -217,6 +248,9 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
 
     suspend fun loadIdeaOnce(ideaId: Long): IdeaNoteWithDetails? = repository.getIdeaOnce(ideaId)
 
+    /** Live view of one idea, for the editor's background merge. */
+    fun observeIdea(ideaId: Long): Flow<IdeaNoteWithDetails?> = repository.observeIdea(ideaId)
+
     suspend fun loadSongOnce(songId: Long): SongEntity? = repository.getSongOnce(songId)
 
     fun saveIdea(
@@ -225,12 +259,47 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
         onSaved: (Long) -> Unit = {}
     ) {
         viewModelScope.launch {
+            // Transcription is edge-triggered by the per-audio toggle:
+            // capture the persisted toggle states BEFORE this save
+            // overwrites them, so a clip is (re-)queued only when its
+            // toggle moves off -> on (a brand-new clip counts as off).
+            // Saving with the toggle already on does not re-transcribe.
+            val previousToggles: Map<String, Boolean> = if (idea.id > 0L) {
+                repository.getIdeaOnce(idea.id)?.orderedBlocks
+                    ?.filter {
+                        it.blockType == BlockType.AUDIO &&
+                            !it.audioFilePath.isNullOrBlank()
+                    }
+                    ?.associate { it.audioFilePath!! to it.transcriptionEnabled }
+                    ?: emptyMap()
+            } else {
+                emptyMap()
+            }
             val savedId = repository.saveIdea(idea, blocks)
             onSaved(savedId)
             // Keep the vector store fresh: embed the saved idea in the
             // background. Best-effort — a failure here never breaks saving.
             runCatching {
                 repository.getIdeaOnce(savedId)?.let { aiService.embedIdea(it) }
+            }
+            // Queue background transcription for the clips whose toggle
+            // just switched on (see previousToggles above) — including
+            // clips in older notes toggled on later, and clips re-armed
+            // by an off -> on cycle after an earlier transcription.
+            // A no-op unless transcription is also enabled with a
+            // provider key. WorkManager finishes it even if the app is
+            // closed right after saving.
+            blocks.filter {
+                it.blockType == BlockType.AUDIO && it.transcriptionEnabled &&
+                    !it.audioFilePath.isNullOrBlank() &&
+                    previousToggles[it.audioFilePath] != true
+            }.forEach { block ->
+                TranscriptionWorker.enqueue(
+                    getApplication(),
+                    TranscriptionWorker.TARGET_IDEA,
+                    savedId,
+                    block.audioFilePath!!
+                )
             }
             refreshAiState()
         }
@@ -267,6 +336,53 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    // ---- Song audio blocks (melodies attached to a song) ----
+
+    fun songAudioBlocks(songId: Long): Flow<List<SongAudioBlockEntity>> =
+        repository.observeSongAudioBlocks(songId)
+
+    fun addRecordedAudioToSong(songId: Long, recorded: RecordedAudioResult) {
+        if (songId <= 0L) return
+        viewModelScope.launch {
+            repository.addSongAudioBlock(
+                songId = songId,
+                label = "",
+                audioFilePath = recorded.filePath,
+                audioDurationMs = recorded.durationMs
+            )
+            // No transcription in songwriting mode: transcription is an
+            // idea-mode feature, gated per audio block there.
+            _snackbarMessage.value = "Melody added to this song."
+        }
+    }
+
+    fun updateSongAudioLabel(block: SongAudioBlockEntity, label: String) {
+        viewModelScope.launch {
+            repository.updateSongAudioBlock(block.copy(label = label))
+        }
+    }
+
+    fun deleteSongAudioBlock(block: SongAudioBlockEntity) {
+        viewModelScope.launch {
+            if (playbackState.value.activePath == block.audioFilePath) {
+                audioPlayer.stop()
+            }
+            repository.deleteSongAudioBlock(block)
+            _snackbarMessage.value = "Audio block removed from song."
+        }
+    }
+
+    /**
+     * Copies the idea's audio into the song as song-owned blocks labelled
+     * with the idea's name (see LyricVaultRepository.copyIdeaAudioIntoSong).
+     */
+    fun addIdeaAudioToSong(songId: Long, idea: IdeaNoteWithDetails) {
+        if (songId <= 0L) return
+        viewModelScope.launch {
+            repository.copyIdeaAudioIntoSong(songId, idea)
+        }
+    }
+
     fun markIdeaUsed(ideaId: Long, songId: Long, songTitle: String) {
         viewModelScope.launch {
             repository.markIdeaUsedInSong(ideaId, songId, songTitle)
@@ -285,6 +401,27 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
 
     fun cancelRecordingAudio() {
         audioRecorder.cancelRecording()
+    }
+
+    /**
+     * Copies a picked image into the app's image store for an idea block.
+     * The editor adds the block when the path comes back; a null result
+     * means the copy failed and nothing is added.
+     */
+    fun importIdeaImage(uri: Uri, onResult: (String?) -> Unit) {
+        viewModelScope.launch {
+            val path = repository.importImageFromUri(uri)
+            if (path == null) {
+                _snackbarMessage.value = "Could not add that image."
+            }
+            onResult(path)
+        }
+    }
+
+    fun deleteImageFile(path: String?) {
+        viewModelScope.launch {
+            repository.deleteBlockFileIfExists(path)
+        }
     }
 
     fun deleteAudioFile(path: String?) {
@@ -339,6 +476,9 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
                 geminiModel = aiSettings.geminiModel,
                 customInstruction = aiSettings.customInstruction,
                 hasGeminiKey = apiKeyStore.hasGeminiKey(),
+                transcriptionEnabled = aiSettings.transcriptionEnabled,
+                transcriptionProvider = aiSettings.transcriptionProvider,
+                hasGroqKey = apiKeyStore.hasGroqKey(),
                 keyStorageEncrypted = apiKeyStore.storageEncrypted,
                 downloads = downloads,
                 embeddedCount = embedded,
@@ -425,6 +565,29 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
+    /**
+     * After a backup import applies stored AI settings, queue downloads
+     * for the selected embedder and LLM models that are not installed
+     * yet. Cloud selections (Gemini) and "none" need no download, and
+     * downloadModel already handles storage checks and the Wi-Fi-only
+     * preference — which by now is the restored one.
+     */
+    /** Returns how many model downloads were queued. */
+    fun redownloadSelectedAiModels(): Int {
+        var queued = 0
+        listOf(aiSettings.embedderId, aiSettings.llmId)
+            .distinct()
+            .forEach { modelId ->
+                val model = ModelCatalog.byId(modelId) ?: return@forEach
+                if (model.noDownload) return@forEach
+                if (!modelStore.isInstalled(model)) {
+                    downloadModel(modelId)
+                    queued++
+                }
+            }
+        return queued
+    }
+
     private fun observeDownload(model: AiModel, workId: java.util.UUID) {
         downloadJobs[model.id]?.cancel()
         downloadJobs[model.id] = viewModelScope.launch {
@@ -443,6 +606,11 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     WorkInfo.State.SUCCEEDED -> {
                         updateDownload(model.id, AiDownloadState.Installed)
+                        Toast.makeText(
+                            getApplication(),
+                            "AI model installed: ${model.displayName}",
+                            Toast.LENGTH_SHORT
+                        ).show()
                         downloadJobs.remove(model.id)
                         // A fresh embedder means the vault needs embeddings.
                         if (model.kind == com.example.ai.ModelKind.EMBEDDER &&
@@ -626,6 +794,28 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    // ---- Audio transcription settings ----
+
+    fun setTranscriptionEnabled(enabled: Boolean) {
+        aiSettings.transcriptionEnabled = enabled
+        refreshAiState()
+    }
+
+    fun saveGroqKey(key: String) {
+        if (key.isBlank()) {
+            _snackbarMessage.value = "Paste your Groq API key first."
+            return
+        }
+        apiKeyStore.setGroqKey(key)
+        _snackbarMessage.value = "Groq key saved."
+        refreshAiState()
+    }
+
+    fun clearGroqKey() {
+        apiKeyStore.clearGroqKey()
+        refreshAiState()
+    }
+
     fun reembedVault() {
         viewModelScope.launch {
             val ideas = repository.getAllIdeasOnce()
@@ -665,15 +855,40 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
         _explanations.value = _explanations.value - ideaId
     }
 
-    fun exportVaultJson(uri: Uri, includeAudioBase64: Boolean) {
+    /**
+     * Drops every generated "Why this fits" explanation. Explanations are
+     * session-scoped to one song visit: the songwriting screen calls this
+     * when a song is opened and when it is left, so a reason written for
+     * one song (or an earlier visit) never shows up under another.
+     */
+    fun clearExplanations() {
+        _explanations.value = emptyMap()
+    }
+
+    fun exportVaultJson(
+        uri: Uri,
+        includeAudioBase64: Boolean,
+        includeAiPrefs: Boolean,
+        includeImagesBase64: Boolean
+    ) {
         viewModelScope.launch {
-            _backupState.value = BackupOperationState.Working
-            val result = backupManager.exportToUri(uri, includeAudioBase64)
+            _backupState.value = BackupOperationState.Working()
+            val result = backupManager.exportToUri(
+                uri, includeAudioBase64, includeAiPrefs, includeImagesBase64
+            )
             result.fold(
                 onSuccess = { summary: BackupSummary ->
-                    val audioPart = if (includeAudioBase64) ", ${summary.audioClipsCount} audio clips" else " (text-only JSON)"
+                    val mediaParts = buildList {
+                        if (includeAudioBase64) add("${summary.audioClipsCount} audio clips")
+                        if (includeImagesBase64) add("${summary.imagesCount} images")
+                    }
+                    val mediaPart = if (mediaParts.isEmpty()) {
+                        " (text-only JSON)"
+                    } else {
+                        ", " + mediaParts.joinToString(", ")
+                    }
                     _backupState.value = BackupOperationState.Success(
-                        "Exported ${summary.ideasCount} ideas, ${summary.songsCount} songs$audioPart."
+                        "Exported ${summary.ideasCount} ideas, ${summary.songsCount} songs$mediaPart."
                     )
                 },
                 onFailure = { err ->
@@ -685,22 +900,59 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun importVaultFile(uri: Uri) {
+    fun importVaultFile(
+        uri: Uri,
+        includeAudio: Boolean,
+        applyAiPrefs: Boolean,
+        includeImages: Boolean
+    ) {
         viewModelScope.launch {
-            _backupState.value = BackupOperationState.Working
-            val result = backupManager.importFromUri(uri)
+            _backupState.value = BackupOperationState.Working()
+            var lastFraction = -1f
+            var lastLabel = ""
+            val result = backupManager.importFromUri(
+                uri, includeAudio, applyAiPrefs, includeImages
+            ) { fraction, label ->
+                // The importer reports after every song/idea; only
+                // republish when something visibly changed so the UI
+                // is not rebuilt hundreds of times on a big file.
+                if (label != lastLabel || fraction - lastFraction >= 0.01f) {
+                    lastLabel = label
+                    lastFraction = fraction
+                    _backupState.value = BackupOperationState.Working(
+                        message = label,
+                        fraction = fraction
+                    )
+                }
+            }
             result.fold(
                 onSuccess = { summary: BackupSummary ->
                     val parts = buildList {
                         add("${summary.ideasCount} ideas")
                         if (summary.songsCount > 0) add("${summary.songsCount} songs")
                         if (summary.audioClipsCount > 0) add("${summary.audioClipsCount} audio clips")
+                        if (summary.imagesCount > 0) add("${summary.imagesCount} images")
                     }
                     _backupState.value = BackupOperationState.Success(
                         "Imported ${parts.joinToString(", ")} into your local vault."
                     )
                     // New ideas need embeddings for AI matching.
                     if (summary.ideasCount > 0) reembedVault()
+                    // A backup that carried AI settings has just applied
+                    // them: fetch the selected models again so the
+                    // restored setup works without a trip through the
+                    // AI settings screen.
+                    if (summary.appliedAiSettings) {
+                        val queued = redownloadSelectedAiModels()
+                        refreshAiState()
+                        if (queued > 0) {
+                            Toast.makeText(
+                                getApplication(),
+                                "AI models installing in the background…",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
                 },
                 onFailure = { err ->
                     _backupState.value = BackupOperationState.Error(
@@ -713,7 +965,7 @@ class LyricVaultViewModel(application: Application) : AndroidViewModel(applicati
 
     fun bulkImportText(rawText: String, tag: String) {
         viewModelScope.launch {
-            _backupState.value = BackupOperationState.Working
+            _backupState.value = BackupOperationState.Working()
             val count = repository.bulkImportPlainTextIdeas(rawText, defaultTag = tag.ifBlank { "imported" })
             if (count > 0) {
                 _backupState.value = BackupOperationState.Success("Imported $count ideas into your Vault.")

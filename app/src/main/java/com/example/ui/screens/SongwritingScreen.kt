@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,7 +38,12 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.FindInPage
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Search
@@ -72,6 +82,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -80,15 +91,21 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import com.example.data.local.BlockType
 import com.example.data.local.IdeaNoteWithDetails
+import com.example.data.local.SongAudioBlockEntity
 import com.example.data.local.SongEntity
 import com.example.domain.audio.PlaybackState
+import com.example.domain.audio.RecordingState
 import com.example.domain.matching.MatchMode
 import com.example.domain.matching.SplitMatchResult
 import com.example.domain.matching.VaultMatchItem
 import com.example.domain.matching.VaultMatchResult
 import com.example.ui.components.AudioTileCard
+import com.example.ui.components.LiveRecordingBar
 import com.example.ui.components.MatchScoreBadge
 import com.example.ui.components.UsageBadge
 import com.example.ui.viewmodel.ExplanationState
@@ -101,6 +118,7 @@ fun SongwritingScreen(
     songId: Long?,
     allIdeas: List<IdeaNoteWithDetails>,
     playbackState: PlaybackState,
+    recordingState: RecordingState,
     viewModel: LyricVaultViewModel,
     onOpenIdea: (Long) -> Unit,
     onOpenAiSettings: () -> Unit,
@@ -108,6 +126,10 @@ fun SongwritingScreen(
 ) {
     var currentSongId by remember { mutableLongStateOf(songId ?: 0L) }
     var createdAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    // Signature of the song exactly as loaded (and as last saved), so
+    // persistSong can tell "opened and closed" from "actually edited":
+    // updatedAt must move only when the song itself changes.
+    var loadedSongSignature by remember { mutableStateOf<String?>(null) }
     var songTitle by remember { mutableStateOf("") }
     var vibeDescription by remember { mutableStateOf("") }
     var lyricsField by remember { mutableStateOf(TextFieldValue("")) }
@@ -120,9 +142,50 @@ fun SongwritingScreen(
     var matchMode by remember { mutableStateOf(MatchMode.WHOLE_SONG_VIBE) }
     var specificLineQuery by remember { mutableStateOf("") }
     var matchResult by remember { mutableStateOf(SplitMatchResult()) }
+
+    // Bumped by the matches pane's Refresh button to force the matching
+    // effect below to run again on demand.
+    var matchRefreshKey by remember { mutableIntStateOf(0) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showLinePickerDialog by remember { mutableStateOf(false) }
     var isLoaded by remember { mutableStateOf(false) }
+    var isLyricsFullscreen by remember { mutableStateOf(false) }
+    var permissionDeniedNotice by remember { mutableStateOf(false) }
+
+    val context = LocalContext.current
+
+    // Audio blocks attached to this song — recorded here, or brought in
+    // from vault ideas. Empty until the song exists (id 0 has no blocks).
+    val songAudioBlocks by remember(currentSongId) {
+        viewModel.songAudioBlocks(currentSongId)
+    }.collectAsState(initial = emptyList())
+
+    val existingIdeaIds = remember(allIdeas) { allIdeas.map { it.idea.id }.toSet() }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            permissionDeniedNotice = false
+            viewModel.startRecordingAudio()
+        } else {
+            permissionDeniedNotice = true
+        }
+    }
+
+    fun requestOrStartRecording() {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            permissionDeniedNotice = false
+            viewModel.startRecordingAudio()
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
 
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -137,6 +200,10 @@ fun SongwritingScreen(
                 vibeDescription = loaded.vibeDescription
                 lyricsField = TextFieldValue(loaded.lyrics)
                 songInstruction = loaded.customInstruction ?: ""
+                loadedSongSignature = listOf(
+                    loaded.title, loaded.vibeDescription, loaded.lyrics,
+                    loaded.customInstruction ?: ""
+                ).joinToString("\u0001")
             }
         }
         isLoaded = true
@@ -183,11 +250,21 @@ fun SongwritingScreen(
 
     val aiUiState by viewModel.aiUiState.collectAsState()
     val explanations by viewModel.explanations.collectAsState()
+
+    // "Why this fits" explanations live in the ViewModel, keyed by idea
+    // only — without this they would follow the idea into every other
+    // song and every later visit. They are session-scoped instead:
+    // cleared when this song is opened (below) and when it is left (the
+    // DisposableEffect further down), so each visit generates them fresh
+    // against this song's own context.
+    LaunchedEffect(songId) {
+        viewModel.clearExplanations()
+    }
     val llmConfigured = aiUiState.enabled && aiUiState.llmId != com.example.ai.AiSettings.LLM_NONE
 
     LaunchedEffect(
         vibeDescription, lyricsField.text, specificLineQuery, matchMode, allIdeas,
-        songInstruction, aiUiState.customInstruction
+        songInstruction, aiUiState.customInstruction, matchRefreshKey
     ) {
         delay(180L)
         matchResult = viewModel.computeMatches(
@@ -196,6 +273,25 @@ fun SongwritingScreen(
             mode = matchMode,
             songInstruction = songInstruction
         )
+    }
+
+    // The matches pane's Refresh button: re-run matching, and regenerate
+    // every explanation that is already on screen so its wording is
+    // produced fresh from this song's current vibe, lyrics and
+    // instruction — never carried over from an earlier run.
+    fun refreshMatches() {
+        val toRegenerate = explanations.filterValues {
+            it is ExplanationState.Done || it is ExplanationState.Error
+        }.keys
+        viewModel.clearExplanations()
+        matchRefreshKey++
+        toRegenerate.forEach { ideaId ->
+            viewModel.explainMatch(
+                ideaId,
+                effectiveQuery(),
+                songInstruction = songInstruction
+            )
+        }
     }
 
     // The instruction actually in effect for this song (per-song wins,
@@ -207,11 +303,28 @@ fun SongwritingScreen(
         )
     }
 
-    fun persistSong(then: (Long) -> Unit = {}) {
+    fun currentSongSignature(): String = listOf(
+        songTitle.trim(),
+        vibeDescription.trim(),
+        lyricsField.text,
+        songInstruction.trim()
+    ).joinToString("\u0001")
+
+    fun persistSong(force: Boolean = false, then: (Long) -> Unit = {}) {
         val hasAny = songTitle.isNotBlank() || vibeDescription.isNotBlank() ||
             lyricsField.text.isNotBlank() || songInstruction.isNotBlank()
-        if (!hasAny && currentSongId == 0L) {
+        if (!hasAny && currentSongId == 0L && !force) {
             then(0L)
+            return
+        }
+        // Opened-and-closed is not an edit: when nothing differs from
+        // the loaded (or last-saved) state, skip the save entirely so
+        // the song's updatedAt — and its place in the songs list —
+        // stays exactly where it was.
+        if (!force && currentSongId > 0L && loadedSongSignature != null &&
+            currentSongSignature() == loadedSongSignature
+        ) {
+            then(currentSongId)
             return
         }
         val entity = SongEntity(
@@ -225,11 +338,25 @@ fun SongwritingScreen(
         )
         viewModel.saveSong(entity) { savedId ->
             currentSongId = savedId
+            loadedSongSignature = currentSongSignature()
             then(savedId)
         }
     }
 
-    fun markIdeaUsedHere(ideaId: Long, alsoInsertText: String? = null) {
+    fun stopRecordingAndAttach() {
+        val recorded = viewModel.stopRecordingAudio() ?: return
+        // An audio block needs a saved song to belong to, so force-persist
+        // first — a brand-new song may still be completely blank here.
+        persistSong(force = true) { savedId ->
+            if (savedId > 0L) {
+                viewModel.addRecordedAudioToSong(savedId, recorded)
+            } else {
+                viewModel.deleteAudioFile(recorded.filePath)
+            }
+        }
+    }
+
+    fun markIdeaUsedHere(ideaId: Long, alsoInsertText: String? = null, withAudio: Boolean = false) {
         if (!alsoInsertText.isNullOrBlank()) {
             val currentText = lyricsField.text
             val separator = when {
@@ -249,6 +376,13 @@ fun SongwritingScreen(
                 songId = savedSongId,
                 songTitle = songTitle.ifBlank { "Untitled Song" }
             )
+            if (withAudio) {
+                // Insert & Use also brings the idea's audio into the song
+                // as its own labelled block(s) below the lyrics.
+                allIdeas.firstOrNull { it.idea.id == ideaId }?.let { detail ->
+                    viewModel.addIdeaAudioToSong(savedSongId, detail)
+                }
+            }
         }
     }
 
@@ -257,6 +391,9 @@ fun SongwritingScreen(
         // open over the list screen after navigating back.
         keyboardController?.hide()
         focusManager.clearFocus()
+        if (recordingState.isRecording) {
+            viewModel.cancelRecordingAudio()
+        }
         viewModel.audioPlayer.stop()
         persistSong { onNavigateBack() }
     }
@@ -268,6 +405,10 @@ fun SongwritingScreen(
     DisposableEffect(Unit) {
         onDispose {
             viewModel.audioPlayer.stop()
+            // Leaving the song ends the match session (see the
+            // LaunchedEffect(songId) above): no explanation survives
+            // into the next song or the next visit to this one.
+            viewModel.clearExplanations()
         }
     }
 
@@ -382,6 +523,20 @@ fun SongwritingScreen(
                             matchMode = MatchMode.SPECIFIC_LINE
                         },
                         onOpenLinePicker = { showLinePickerDialog = true },
+                        songAudioBlocks = songAudioBlocks,
+                        existingIdeaIds = existingIdeaIds,
+                        playbackState = playbackState,
+                        recordingState = recordingState,
+                        permissionDeniedNotice = permissionDeniedNotice,
+                        onRecordMelody = { requestOrStartRecording() },
+                        onStopRecording = { stopRecordingAndAttach() },
+                        onCancelRecording = { viewModel.cancelRecordingAudio() },
+                        onAudioLabelChange = { block, label -> viewModel.updateSongAudioLabel(block, label) },
+                        onDeleteAudioBlock = { block -> viewModel.deleteSongAudioBlock(block) },
+                        onTogglePlay = { viewModel.audioPlayer.togglePlay(it) },
+                        onSeek = { p, f -> viewModel.audioPlayer.seekTo(p, f) },
+                        onOpenIdea = onOpenIdea,
+                        onOpenFullscreen = { isLyricsFullscreen = true },
                         modifier = Modifier
                             .weight(1.1f)
                             .fillMaxHeight()
@@ -399,7 +554,7 @@ fun SongwritingScreen(
                         onTogglePlay = { viewModel.audioPlayer.togglePlay(it) },
                         onSeek = { p, f -> viewModel.audioPlayer.seekTo(p, f) },
                         onMarkUsed = { id -> markIdeaUsedHere(id, alsoInsertText = null) },
-                        onInsertAndMarkUsed = { id, snippet -> markIdeaUsedHere(id, alsoInsertText = snippet) },
+                        onInsertAndMarkUsed = { id, snippet -> markIdeaUsedHere(id, alsoInsertText = snippet, withAudio = true) },
                         onOpenIdea = onOpenIdea,
                         onOpenLinePicker = { showLinePickerDialog = true },
                         aiEnabled = aiUiState.enabled,
@@ -413,6 +568,7 @@ fun SongwritingScreen(
                                 songInstruction = songInstruction
                             )
                         },
+                        onRefreshMatches = { refreshMatches() },
                         onOpenAiSettings = onOpenAiSettings,
                         modifier = Modifier
                             .weight(0.9f)
@@ -459,8 +615,12 @@ fun SongwritingScreen(
                             },
                             modifier = Modifier.testTag("songwriting_tab_suggestions")
                         ) {
-                            val badge = if (matchResult.totalCount > 0) " (${matchResult.totalCount})" else ""
-                            Text("Vault Matches$badge")
+                            // No count badge on this tab: the number
+                            // made the segmented control resize as it
+                            // changed. The label stays static, exactly
+                            // like the Write Lyrics tab — the pane itself
+                            // still shows how many ideas matched.
+                            Text("Vault Matches", maxLines = 1)
                         }
                     }
 
@@ -485,6 +645,20 @@ fun SongwritingScreen(
                                 activeCompactTab = 1
                             },
                             onOpenLinePicker = { showLinePickerDialog = true },
+                            songAudioBlocks = songAudioBlocks,
+                            existingIdeaIds = existingIdeaIds,
+                            playbackState = playbackState,
+                            recordingState = recordingState,
+                            permissionDeniedNotice = permissionDeniedNotice,
+                            onRecordMelody = { requestOrStartRecording() },
+                            onStopRecording = { stopRecordingAndAttach() },
+                            onCancelRecording = { viewModel.cancelRecordingAudio() },
+                            onAudioLabelChange = { block, label -> viewModel.updateSongAudioLabel(block, label) },
+                            onDeleteAudioBlock = { block -> viewModel.deleteSongAudioBlock(block) },
+                            onTogglePlay = { viewModel.audioPlayer.togglePlay(it) },
+                            onSeek = { p, f -> viewModel.audioPlayer.seekTo(p, f) },
+                            onOpenIdea = onOpenIdea,
+                            onOpenFullscreen = { isLyricsFullscreen = true },
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
@@ -503,7 +677,7 @@ fun SongwritingScreen(
                             onSeek = { p, f -> viewModel.audioPlayer.seekTo(p, f) },
                             onMarkUsed = { id -> markIdeaUsedHere(id, alsoInsertText = null) },
                             onInsertAndMarkUsed = { id, snippet ->
-                                markIdeaUsedHere(id, alsoInsertText = snippet)
+                                markIdeaUsedHere(id, alsoInsertText = snippet, withAudio = true)
                                 activeCompactTab = 0
                             },
                             onOpenIdea = onOpenIdea,
@@ -519,6 +693,7 @@ fun SongwritingScreen(
                                     songInstruction = songInstruction
                                 )
                             },
+                            onRefreshMatches = { refreshMatches() },
                             onOpenAiSettings = onOpenAiSettings,
                             modifier = Modifier
                                 .weight(1f)
@@ -602,7 +777,83 @@ fun SongwritingScreen(
             }
         )
     }
+
+    if (isLyricsFullscreen) {
+        // Distraction-free mode: nothing on screen but the lyrics sheet.
+        Dialog(
+            onDismissRequest = { isLyricsFullscreen = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false
+            )
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = MaterialTheme.colorScheme.background
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        // The dialog window does not resize for the keyboard
+                        // (decorFitsSystemWindows = false), so consume the IME
+                        // inset here: without it the keyboard draws over the
+                        // bottom of the text field and its last lines can
+                        // never be scrolled into view. With imePadding the
+                        // field's viewport ends at the top of the keyboard,
+                        // so scrolling reaches the final line.
+                        .imePadding()
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "LYRICS",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        IconButton(
+                            onClick = { isLyricsFullscreen = false },
+                            modifier = Modifier.testTag("lyrics_fullscreen_close_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.FullscreenExit,
+                                contentDescription = "Exit full screen"
+                            )
+                        }
+                    }
+
+                    BasicTextField(
+                        value = lyricsField,
+                        onValueChange = { lyricsField = it },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .testTag("song_lyrics_input_fullscreen"),
+                        decorationBox = { inner ->
+                            if (lyricsField.text.isBlank()) {
+                                Text(
+                                    text = "Start writing your verses, pre-chorus, or hook...",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                )
+                            }
+                            inner()
+                        }
+                    )
+                }
+            }
+        }
+    }
 }
+
 
 @Composable
 private fun LyricEditorPane(
@@ -619,6 +870,20 @@ private fun LyricEditorPane(
     cursorLine: String,
     onMatchSpecificLine: (String) -> Unit,
     onOpenLinePicker: () -> Unit,
+    songAudioBlocks: List<SongAudioBlockEntity>,
+    existingIdeaIds: Set<Long>,
+    playbackState: PlaybackState,
+    recordingState: RecordingState,
+    permissionDeniedNotice: Boolean,
+    onRecordMelody: () -> Unit,
+    onStopRecording: () -> Unit,
+    onCancelRecording: () -> Unit,
+    onAudioLabelChange: (SongAudioBlockEntity, String) -> Unit,
+    onDeleteAudioBlock: (SongAudioBlockEntity) -> Unit,
+    onTogglePlay: (String) -> Unit,
+    onSeek: (String, Float) -> Unit,
+    onOpenIdea: (Long) -> Unit,
+    onOpenFullscreen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -816,6 +1081,15 @@ private fun LyricEditorPane(
                             Text("Pick Line to Match", style = MaterialTheme.typography.labelSmall)
                         }
                     }
+                    IconButton(
+                        onClick = onOpenFullscreen,
+                        modifier = Modifier.testTag("lyrics_fullscreen_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Fullscreen,
+                            contentDescription = "Write lyrics in full screen"
+                        )
+                    }
                 }
 
                 BasicTextField(
@@ -842,6 +1116,252 @@ private fun LyricEditorPane(
                 )
             }
         }
+
+        // Melody blocks for this song — recorded here, or brought in from
+        // vault ideas via Insert & Use. Each block sits below the lyrics
+        // with its own small label above the player.
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "MELODY BLOCKS",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (songAudioBlocks.isNotEmpty()) {
+                    Text(
+                        text = "${songAudioBlocks.size} attached",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (permissionDeniedNotice || recordingState.errorMessage != null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.errorContainer
+                ) {
+                    Text(
+                        text = recordingState.errorMessage
+                            ?: "Microphone permission is required to record a melody for this song. Tap Record Melody again to allow.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp)
+                    )
+                }
+            }
+
+            if (recordingState.isRecording) {
+                LiveRecordingBar(
+                    recordingState = recordingState,
+                    onStopAndSave = onStopRecording,
+                    onCancel = onCancelRecording
+                )
+            } else {
+                Button(
+                    onClick = onRecordMelody,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.tertiary,
+                        contentColor = MaterialTheme.colorScheme.onTertiary
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("song_record_melody_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Mic,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Record Melody",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (songAudioBlocks.isEmpty() && !recordingState.isRecording) {
+                Text(
+                    text = "No audio attached yet. Record a melody for this song, or use Insert & Use on a Vault Match that has one — its audio lands here too.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            songAudioBlocks.forEach { block ->
+                SongAudioBlockItem(
+                    block = block,
+                    sourceIdeaExists = block.sourceIdeaId != null && block.sourceIdeaId in existingIdeaIds,
+                    playbackState = playbackState,
+                    onTogglePlay = onTogglePlay,
+                    onSeek = onSeek,
+                    onLabelChange = onAudioLabelChange,
+                    onDelete = onDeleteAudioBlock,
+                    onOpenIdea = onOpenIdea
+                )
+            }
+        }
+    }
+}
+
+/**
+ * One audio block attached to a song: a small label textbox above the
+ * player. Blocks brought in from a vault idea start out labelled with the
+ * idea's name, and tapping that name opens the idea itself; the pencil
+ * switches the label into edit mode (for idea-linked blocks, plain text
+ * otherwise — the name stays tappable only while it is a link).
+ */
+@Composable
+private fun SongAudioBlockItem(
+    block: SongAudioBlockEntity,
+    sourceIdeaExists: Boolean,
+    playbackState: PlaybackState,
+    onTogglePlay: (String) -> Unit,
+    onSeek: (String, Float) -> Unit,
+    onLabelChange: (SongAudioBlockEntity, String) -> Unit,
+    onDelete: (SongAudioBlockEntity) -> Unit,
+    onOpenIdea: (Long) -> Unit
+) {
+    var editingLabel by remember(block.id) { mutableStateOf(false) }
+    var labelDraft by remember(block.id) { mutableStateOf(block.label) }
+    val linkedIdeaId = block.sourceIdeaId?.takeIf { sourceIdeaExists }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (editingLabel) {
+                    BasicTextField(
+                        value = labelDraft,
+                        onValueChange = { labelDraft = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("song_audio_label_input_${block.id}"),
+                        decorationBox = { inner ->
+                            if (labelDraft.isBlank()) {
+                                Text(
+                                    text = "Label this audio…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                                )
+                            }
+                            inner()
+                        }
+                    )
+                    IconButton(
+                        onClick = {
+                            onLabelChange(block, labelDraft.trim())
+                            editingLabel = false
+                        },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = "Save label",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                } else {
+                    Text(
+                        text = block.label.ifBlank { "Untitled audio" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (linkedIdeaId != null) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .then(
+                                if (linkedIdeaId != null) {
+                                    Modifier.clickable { onOpenIdea(linkedIdeaId) }
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .testTag("song_audio_label_${block.id}")
+                    )
+                    IconButton(
+                        onClick = {
+                            labelDraft = block.label
+                            editingLabel = true
+                        },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Edit,
+                            contentDescription = "Edit label",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = { onDelete(block) },
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DeleteOutline,
+                        contentDescription = "Delete audio block",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            if (linkedIdeaId != null && !editingLabel) {
+                Text(
+                    text = "From your vault idea — tap the name to open it",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            AudioTileCard(
+                audioPath = block.audioFilePath,
+                durationMs = block.audioDurationMs,
+                caption = "",
+                playbackState = playbackState,
+                onTogglePlay = onTogglePlay,
+                onSeek = onSeek,
+                editable = false
+            )
+        }
     }
 }
 
@@ -866,6 +1386,7 @@ private fun SuggestionsPane(
     activeInstruction: String,
     explanations: Map<Long, ExplanationState>,
     onExplain: (Long) -> Unit,
+    onRefreshMatches: () -> Unit,
     onOpenAiSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -924,21 +1445,34 @@ private fun SuggestionsPane(
                         .padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = "YOUR OWN NOTES ONLY • OFFLINE",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary
                         )
-                        Text(
-                            text = "$totalVaultIdeas notes",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "$totalVaultIdeas notes",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            IconButton(
+                                onClick = onRefreshMatches,
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("matches_refresh_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Refresh,
+                                    contentDescription = "Refresh matches",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
 
                     // Mode Switcher: Whole Song Vibe vs Specific Line.
