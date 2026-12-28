@@ -1,12 +1,15 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.net.Uri
+import android.webkit.MimeTypeMap
 import com.example.data.local.BlockType
 import com.example.data.local.IdeaBlockEntity
 import com.example.data.local.IdeaNoteEntity
 import com.example.data.local.IdeaNoteWithDetails
 import com.example.data.local.IdeaUsageEntity
 import com.example.data.local.LyricVaultDao
+import com.example.data.local.SongAudioBlockEntity
 import com.example.data.local.SongEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -41,19 +44,54 @@ class LyricVaultRepository(
         val existing = dao.getIdeaByIdOnce(ideaId)
         dao.deleteIdeaById(ideaId)
         withContext(Dispatchers.IO) {
-            existing?.blocks
-                ?.filter { it.blockType == BlockType.AUDIO && !it.audioFilePath.isNullOrBlank() }
-                ?.forEach { block ->
-                    runCatching { File(block.audioFilePath!!).delete() }
+            existing?.blocks?.forEach { block ->
+                when (block.blockType) {
+                    BlockType.AUDIO ->
+                        if (!block.audioFilePath.isNullOrBlank()) {
+                            runCatching { File(block.audioFilePath!!).delete() }
+                        }
+                    BlockType.IMAGE ->
+                        if (!block.imageFilePath.isNullOrBlank()) {
+                            runCatching { File(block.imageFilePath!!).delete() }
+                        }
                 }
+            }
         }
     }
 
     suspend fun deleteAudioFileIfExists(path: String?) {
+        deleteBlockFileIfExists(path)
+    }
+
+    /** Deletes any block-owned media file (audio clip or idea image). */
+    suspend fun deleteBlockFileIfExists(path: String?) {
         if (path.isNullOrBlank()) return
         withContext(Dispatchers.IO) {
             runCatching { File(path).delete() }
         }
+    }
+
+    /**
+     * Copies an image picked by the user (photo picker / document picker
+     * Uri) into the app's own images directory and returns the new file's
+     * path. The copy matters: picker Uris are temporary grants, while the
+     * idea must own its image for as long as it exists — same reason idea
+     * audio is recorded straight into the clips directory.
+     */
+    suspend fun importImageFromUri(uri: Uri): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val mime = appContext.contentResolver.getType(uri)
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                ?.takeIf { it.isNotBlank() } ?: "jpg"
+            val target = File(
+                ideaImagesDirectory(),
+                "idea_img_${System.currentTimeMillis()}_${System.nanoTime()}.$ext"
+            )
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            } ?: return@runCatching null
+            if (target.exists() && target.length() > 0L) target.absolutePath else null
+        }.getOrNull()
     }
 
     suspend fun saveSong(song: SongEntity): Long {
@@ -67,12 +105,93 @@ class LyricVaultRepository(
     }
 
     suspend fun deleteSong(songId: Long) {
+        // Rows in song_audio_blocks cascade with the song row, but the
+        // audio files are the song's own copies and need deleting by hand.
+        val audioBlocks = dao.getSongAudioBlocksOnce(songId)
         dao.deleteSongById(songId)
+        withContext(Dispatchers.IO) {
+            audioBlocks.forEach { block ->
+                runCatching { File(block.audioFilePath).delete() }
+            }
+        }
     }
+
+    fun observeSongAudioBlocks(songId: Long): Flow<List<SongAudioBlockEntity>> =
+        dao.observeSongAudioBlocks(songId)
+
+    suspend fun addSongAudioBlock(
+        songId: Long,
+        label: String,
+        audioFilePath: String,
+        audioDurationMs: Long,
+        sourceIdeaId: Long? = null
+    ): Long {
+        val nextIndex = dao.maxSongAudioOrderIndex(songId) + 1
+        return dao.insertSongAudioBlock(
+            SongAudioBlockEntity(
+                songId = songId,
+                orderIndex = nextIndex,
+                label = label,
+                audioFilePath = audioFilePath,
+                audioDurationMs = audioDurationMs,
+                sourceIdeaId = sourceIdeaId
+            )
+        )
+    }
+
+    suspend fun updateSongAudioBlock(block: SongAudioBlockEntity) {
+        dao.updateSongAudioBlock(block)
+    }
+
+    suspend fun deleteSongAudioBlock(block: SongAudioBlockEntity) {
+        dao.deleteSongAudioBlockById(block.id)
+        deleteAudioFileIfExists(block.audioFilePath)
+    }
+
+    /**
+     * Brings every audio block of [idea] into the song as song-owned
+     * blocks, each labelled with the idea's name. The audio files are
+     * COPIED into the clips directory: an idea's files are deleted when
+     * the idea is deleted, so referencing them would leave the song with
+     * dead audio. Returns how many blocks were added.
+     */
+    suspend fun copyIdeaAudioIntoSong(songId: Long, idea: IdeaNoteWithDetails): Int {
+        val audioBlocks = idea.orderedBlocks.filter {
+            it.blockType == BlockType.AUDIO && !it.audioFilePath.isNullOrBlank()
+        }
+        var added = 0
+        for (block in audioBlocks) {
+            val copyPath = copyAudioFileIntoClipsDir(block.audioFilePath!!) ?: continue
+            addSongAudioBlock(
+                songId = songId,
+                label = idea.displayHeadline,
+                audioFilePath = copyPath,
+                audioDurationMs = block.audioDurationMs,
+                sourceIdeaId = idea.idea.id
+            )
+            added++
+        }
+        return added
+    }
+
+    private suspend fun copyAudioFileIntoClipsDir(sourcePath: String): String? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val source = File(sourcePath)
+                if (!source.exists()) return@runCatching null
+                val ext = source.extension.ifBlank { "m4a" }
+                val target = File(
+                    audioClipsDirectory(),
+                    "song_copy_${System.currentTimeMillis()}_${System.nanoTime()}.$ext"
+                )
+                source.copyTo(target, overwrite = false)
+                target.absolutePath
+            }.getOrNull()
+        }
 
     suspend fun markIdeaUsedInSong(ideaId: Long, songId: Long, songTitle: String) {
         val now = System.currentTimeMillis()
-        dao.incrementIdeaUsedCount(ideaId, now)
+        dao.incrementIdeaUsedCount(ideaId)
         if (songId > 0L) {
             dao.insertUsage(
                 IdeaUsageEntity(
@@ -131,6 +250,12 @@ class LyricVaultRepository(
 
     fun audioClipsDirectory(): File {
         val dir = File(appContext.filesDir, "audio_clips")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun ideaImagesDirectory(): File {
+        val dir = File(appContext.filesDir, "idea_images")
         if (!dir.exists()) dir.mkdirs()
         return dir
     }

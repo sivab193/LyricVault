@@ -8,11 +8,14 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDone
@@ -22,6 +25,8 @@ import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material3.Icon
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -39,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -49,6 +55,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import androidx.navigation.navDeepLink
 import com.example.ui.screens.AiSettingsScreen
 import com.example.ui.screens.BackupSettingsScreen
 import com.example.ui.screens.IdeaEditorScreen
@@ -56,6 +63,7 @@ import com.example.ui.screens.SongsListScreen
 import com.example.ui.screens.SongwritingScreen
 import com.example.ui.screens.VaultScreen
 import com.example.ui.viewmodel.LyricVaultViewModel
+import android.content.Intent
 
 object Routes {
     const val VAULT = "vault"
@@ -122,7 +130,11 @@ private val editorPopExit: AnimatedContentTransitionScope<NavBackStackEntry>.() 
 }
 
 @Composable
-fun LyricVaultApp(viewModel: LyricVaultViewModel) {
+fun LyricVaultApp(
+    viewModel: LyricVaultViewModel,
+    widgetIntent: Intent? = null,
+    onWidgetIntentConsumed: () -> Unit = {}
+) {
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -136,6 +148,19 @@ fun LyricVaultApp(viewModel: LyricVaultViewModel) {
     val backupState by viewModel.backupState.collectAsStateWithLifecycle()
     val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
+    val backgroundWorkActive by viewModel.backgroundWorkActive.collectAsStateWithLifecycle()
+
+    // Home-screen widget deep links: each tile of the quick-capture widget
+    // launches MainActivity with an ACTION_VIEW intent whose data is a
+    // lyricvault://widget/... URI, registered as a deep link on the two
+    // editor destinations below. Hand the intent to the NavController,
+    // which queues it until the graph is ready and navigates with a
+    // proper back stack; then clear it so it fires exactly once per tap.
+    LaunchedEffect(widgetIntent) {
+        val intent = widgetIntent ?: return@LaunchedEffect
+        navController.handleDeepLink(intent)
+        onWidgetIntentConsumed()
+    }
 
     LaunchedEffect(snackbarMessage) {
         val msg = snackbarMessage
@@ -323,6 +348,12 @@ fun LyricVaultApp(viewModel: LyricVaultViewModel) {
 
                     composable(
                         route = Routes.IDEA_EDITOR,
+                        deepLinks = listOf(
+                            navDeepLink {
+                                uriPattern =
+                                    "lyricvault://widget/idea_editor/{ideaId}/{autoRecord}"
+                            }
+                        ),
                         arguments = listOf(
                             navArgument("ideaId") { type = NavType.LongType },
                             navArgument("autoRecord") { type = NavType.BoolType }
@@ -346,6 +377,11 @@ fun LyricVaultApp(viewModel: LyricVaultViewModel) {
 
                     composable(
                         route = Routes.SONGWRITING,
+                        deepLinks = listOf(
+                            navDeepLink {
+                                uriPattern = "lyricvault://widget/songwriting/{songId}"
+                            }
+                        ),
                         arguments = listOf(
                             navArgument("songId") { type = NavType.LongType }
                         ),
@@ -359,6 +395,7 @@ fun LyricVaultApp(viewModel: LyricVaultViewModel) {
                             songId = if (id > 0L) id else null,
                             allIdeas = allIdeas,
                             playbackState = playbackState,
+                            recordingState = recordingState,
                             viewModel = viewModel,
                             onOpenIdea = { ideaId ->
                                 navController.navigate(Routes.ideaEditor(ideaId = ideaId, autoRecord = false))
@@ -370,5 +407,30 @@ fun LyricVaultApp(viewModel: LyricVaultViewModel) {
                 }
             }
         }
+        // Background-work indicator: a small spinner tucked under the
+        // top bar's right corner while any background job (today:
+        // transcription) is queued or running. Present on every
+        // screen, gone the moment the work finishes, and deliberately
+        // tiny so it never competes with content.
+        if (backgroundWorkActive) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shadowElevation = 3.dp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 64.dp, end = 12.dp)
+                    .size(30.dp)
+                    .testTag("background_work_indicator")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(15.dp),
+                        strokeWidth = 2.dp
+                    )
+                }
+            }
+        }
+
     }
 }

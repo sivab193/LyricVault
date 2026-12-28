@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
@@ -54,6 +56,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -64,6 +67,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -79,6 +84,7 @@ import com.example.data.local.IdeaUsageEntity
 import com.example.domain.audio.PlaybackState
 import com.example.domain.audio.RecordingState
 import com.example.ui.components.AudioTileCard
+import com.example.ui.components.ImageTileCard
 import com.example.ui.components.LiveRecordingBar
 import com.example.ui.components.UsageBadge
 import com.example.ui.components.formatRelativeDate
@@ -92,8 +98,34 @@ private data class EditableBlock(
     val textContent: String = "",
     val audioFilePath: String? = null,
     val audioDurationMs: Long = 0L,
-    val createdAt: Long = System.currentTimeMillis()
+    val imageFilePath: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val transcriptionEnabled: Boolean = false
 )
+
+/**
+ * Identity key used by the editor's live merge to match blocks between
+ * the open editor and the database: audio and image blocks by their
+ * file path (unique per file, stable across saves), text blocks by
+ * createdAt (also preserved across editor saves — a background
+ * transcript's createdAt sits 1 ms after its audio block's).
+ */
+private fun blockKey(
+    blockType: String,
+    audioFilePath: String?,
+    imageFilePath: String?,
+    createdAt: Long
+): String = when (blockType) {
+    BlockType.AUDIO -> "audio:" + (audioFilePath ?: "")
+    BlockType.IMAGE -> "image:" + (imageFilePath ?: "")
+    else -> "text:" + createdAt
+}
+
+private fun blockKey(block: IdeaBlockEntity): String =
+    blockKey(block.blockType, block.audioFilePath, block.imageFilePath, block.createdAt)
+
+private fun blockKey(block: EditableBlock): String =
+    blockKey(block.blockType, block.audioFilePath, block.imageFilePath, block.createdAt)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -108,6 +140,7 @@ fun IdeaEditorScreen(
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    val aiUiState by viewModel.aiUiState.collectAsState()
 
     var currentId by remember { mutableLongStateOf(ideaId ?: 0L) }
     var createdAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -115,8 +148,18 @@ fun IdeaEditorScreen(
     var contextNote by remember { mutableStateOf("") }
     var tags by remember { mutableStateOf("") }
     var usedCount by remember { mutableIntStateOf(0) }
+    // Signature of the idea exactly as loaded, so persistAndExit can
+    // tell "opened and closed" from "actually edited": updatedAt must
+    // move only when the idea itself changes.
+    var loadedSignature by remember { mutableStateOf<String?>(null) }
     var usages by remember { mutableStateOf<List<IdeaUsageEntity>>(emptyList()) }
     val blocks = remember { mutableStateListOf<EditableBlock>() }
+    // The block state this editor last reconciled with the database
+    // (at load, after each save, after each background merge). The
+    // live merge below diffs database emissions against it to tell
+    // "a transcript landed in the background" apart from the user's
+    // own unsaved edits and deletions.
+    var syncedBlocks by remember { mutableStateOf<List<IdeaBlockEntity>>(emptyList()) }
     var isLoaded by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var permissionDeniedNotice by remember { mutableStateOf(false) }
@@ -133,6 +176,24 @@ fun IdeaEditorScreen(
         }
     }
 
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importIdeaImage(uri) { path ->
+                if (path != null) {
+                    blocks.add(
+                        EditableBlock(
+                            blockType = BlockType.IMAGE,
+                            textContent = "",
+                            imageFilePath = path
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     fun requestOrStartRecording() {
         val hasPerm = ContextCompat.checkSelfPermission(
             context,
@@ -146,6 +207,23 @@ fun IdeaEditorScreen(
         }
     }
 
+    fun currentIdeaSignature(): String {
+        val savedBlocks = blocks.filter {
+            it.blockType == BlockType.AUDIO ||
+                (it.blockType == BlockType.IMAGE && !it.imageFilePath.isNullOrBlank()) ||
+                it.textContent.isNotBlank() || blocks.size == 1
+        }
+        val blockPart = savedBlocks.joinToString("\u0002") { b ->
+            listOf(
+                b.blockType, b.textContent, b.audioFilePath ?: "",
+                b.imageFilePath ?: "", b.audioDurationMs.toString(),
+                b.transcriptionEnabled.toString()
+            ).joinToString("\u0001")
+        }
+        return listOf(title.trim(), contextNote.trim(), tags.trim())
+            .joinToString("\u0001") + "\u0003" + blockPart
+    }
+
     LaunchedEffect(ideaId) {
         if (ideaId != null && ideaId > 0L) {
             val loaded = viewModel.loadIdeaOnce(ideaId)
@@ -157,6 +235,7 @@ fun IdeaEditorScreen(
                 tags = loaded.idea.tags
                 usedCount = loaded.idea.usedCount
                 usages = loaded.usages
+                syncedBlocks = loaded.orderedBlocks
                 blocks.clear()
                 loaded.orderedBlocks.forEach { b ->
                     blocks.add(
@@ -165,7 +244,9 @@ fun IdeaEditorScreen(
                             textContent = b.textContent,
                             audioFilePath = b.audioFilePath,
                             audioDurationMs = b.audioDurationMs,
-                            createdAt = b.createdAt
+                            imageFilePath = b.imageFilePath,
+                            createdAt = b.createdAt,
+                            transcriptionEnabled = b.transcriptionEnabled
                         )
                     )
                 }
@@ -174,6 +255,7 @@ fun IdeaEditorScreen(
         if (blocks.isEmpty()) {
             blocks.add(EditableBlock(blockType = BlockType.TEXT, textContent = ""))
         }
+        if (currentId > 0L) loadedSignature = currentIdeaSignature()
         isLoaded = true
     }
 
@@ -184,15 +266,111 @@ fun IdeaEditorScreen(
         }
     }
 
+    // Live merge: while this editor is open, watch the idea in the
+    // database. Background transcription writes its transcript block
+    // (and the audio block's label) straight to the database; this
+    // folds those changes into the open editor so the user sees the
+    // transcript appear under its audio without leaving and reopening.
+    // The merge never touches the user's own in-progress work:
+    //  - a database block counts as NEW only when the database now
+    //    holds more blocks with its key than the last synced state
+    //    did — so a block the user deleted locally is not resurrected,
+    //    while a re-transcription's second transcript still arrives;
+    //  - an audio label is adopted only when the user has not typed
+    //    over the synced caption themselves.
+    LaunchedEffect(currentId, isLoaded) {
+        val observedId = currentId
+        if (!isLoaded || observedId <= 0L) return@LaunchedEffect
+        viewModel.observeIdea(observedId).collect { detail ->
+            if (detail == null) return@collect
+            val dbBlocks = detail.orderedBlocks
+            val syncedCounts = syncedBlocks.groupingBy { blockKey(it) }.eachCount()
+            val seenCounts = mutableMapOf<String, Int>()
+            var anchor = -1
+            for (dbBlock in dbBlocks) {
+                val key = blockKey(dbBlock)
+                val occurrence = seenCounts.getOrDefault(key, 0)
+                seenCounts[key] = occurrence + 1
+                if (occurrence >= (syncedCounts[key] ?: 0)) {
+                    // New in the database since the last sync (a landed
+                    // transcript): insert it right after the previous
+                    // block, which the walk has already placed.
+                    val insertAt = (anchor + 1).coerceIn(0, blocks.size)
+                    blocks.add(
+                        insertAt,
+                        EditableBlock(
+                            blockType = dbBlock.blockType,
+                            textContent = dbBlock.textContent,
+                            audioFilePath = dbBlock.audioFilePath,
+                            audioDurationMs = dbBlock.audioDurationMs,
+                            imageFilePath = dbBlock.imageFilePath,
+                            createdAt = dbBlock.createdAt,
+                            transcriptionEnabled = dbBlock.transcriptionEnabled
+                        )
+                    )
+                    anchor = insertAt
+                } else {
+                    val matchIndex = ((anchor + 1) until blocks.size)
+                        .firstOrNull { blockKey(blocks[it]) == key }
+                        ?: blocks.indices.firstOrNull { blockKey(blocks[it]) == key }
+                    if (matchIndex != null) {
+                        anchor = matchIndex
+                        if (dbBlock.blockType == BlockType.AUDIO) {
+                            val syncedCaption = syncedBlocks
+                                .firstOrNull { blockKey(it) == key }?.textContent
+                            val editorBlock = blocks[matchIndex]
+                            if (dbBlock.textContent != syncedCaption &&
+                                editorBlock.textContent == syncedCaption
+                            ) {
+                                blocks[matchIndex] = editorBlock.copy(
+                                    textContent = dbBlock.textContent
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            syncedBlocks = dbBlocks
+        }
+    }
+
     fun hasContentToSave(): Boolean {
         if (title.isNotBlank() || contextNote.isNotBlank() || tags.isNotBlank()) return true
         return blocks.any {
             (it.blockType == BlockType.TEXT && it.textContent.isNotBlank()) ||
-                (it.blockType == BlockType.AUDIO && !it.audioFilePath.isNullOrBlank())
+                (it.blockType == BlockType.AUDIO && !it.audioFilePath.isNullOrBlank()) ||
+                (it.blockType == BlockType.IMAGE && !it.imageFilePath.isNullOrBlank())
         }
     }
 
-    fun persistAndExit() {
+    fun buildBlockEntities(): List<IdeaBlockEntity> = blocks
+        .filter {
+            it.blockType == BlockType.AUDIO ||
+                (it.blockType == BlockType.IMAGE && !it.imageFilePath.isNullOrBlank()) ||
+                it.textContent.isNotBlank() || blocks.size == 1
+        }
+        .mapIndexed { idx, b ->
+            IdeaBlockEntity(
+                ideaId = currentId,
+                orderIndex = idx,
+                blockType = b.blockType,
+                textContent = b.textContent,
+                audioFilePath = b.audioFilePath,
+                audioDurationMs = b.audioDurationMs,
+                imageFilePath = b.imageFilePath,
+                createdAt = b.createdAt,
+                transcriptionEnabled = b.transcriptionEnabled
+            )
+        }
+
+    /**
+     * The one save path, with two endings. [exit] = true leaves the
+     * editor (back button / system back); [exit] = false is the Save
+     * button: the idea is saved — which is also what triggers any
+     * pending transcription — and the editor STAYS OPEN, so the
+     * transcript block can land in it live via the merge below.
+     */
+    fun persistAndMaybeExit(exit: Boolean) {
         // Dismiss the keyboard and drop focus first: otherwise the IME stays
         // open over the list screen after navigating back.
         keyboardController?.hide()
@@ -211,7 +389,13 @@ fun IdeaEditorScreen(
             }
         }
         viewModel.audioPlayer.stop()
-        if (hasContentToSave()) {
+        // Opened-and-closed is not an edit: an unchanged idea is not
+        // re-saved, so its updatedAt stays where it was. (A recording
+        // stopped above has already landed in blocks, so it counts as
+        // a change and still saves.)
+        val unchanged = currentId > 0L && loadedSignature != null &&
+            currentIdeaSignature() == loadedSignature
+        if (hasContentToSave() && !unchanged) {
             val entity = IdeaNoteEntity(
                 id = currentId,
                 title = title.trim(),
@@ -221,28 +405,29 @@ fun IdeaEditorScreen(
                 createdAt = createdAt,
                 updatedAt = System.currentTimeMillis()
             )
-            val blockEntities = blocks
-                .filter {
-                    it.blockType == BlockType.AUDIO || it.textContent.isNotBlank() || blocks.size == 1
+            val blockEntities = buildBlockEntities()
+            viewModel.saveIdea(entity, blockEntities) { savedId ->
+                if (exit) {
+                    onNavigateBack()
+                } else {
+                    // Staying open: the just-saved state becomes the
+                    // baseline, so leaving later without further edits
+                    // does not re-save, and the live merge diffs
+                    // against what was saved.
+                    currentId = savedId
+                    loadedSignature = currentIdeaSignature()
+                    syncedBlocks = blockEntities.map { it.copy(ideaId = savedId) }
+                    viewModel.showMessage("Idea saved.")
                 }
-                .mapIndexed { idx, b ->
-                    IdeaBlockEntity(
-                        ideaId = currentId,
-                        orderIndex = idx,
-                        blockType = b.blockType,
-                        textContent = b.textContent,
-                        audioFilePath = b.audioFilePath,
-                        audioDurationMs = b.audioDurationMs,
-                        createdAt = b.createdAt
-                    )
-                }
-            viewModel.saveIdea(entity, blockEntities) {
-                onNavigateBack()
             }
-        } else {
+        } else if (exit) {
             onNavigateBack()
         }
     }
+
+    fun persistAndExit() = persistAndMaybeExit(exit = true)
+
+    fun persist() = persistAndMaybeExit(exit = false)
 
     BackHandler {
         persistAndExit()
@@ -250,12 +435,35 @@ fun IdeaEditorScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            if (viewModel.recordingState.value.isRecording) {
-                viewModel.cancelRecordingAudio()
-            }
+            // Do NOT cancel an in-progress recording here. The recording
+            // belongs to the ViewModel, not to this composition, and
+            // onDispose also fires when the composition is torn down and
+            // rebuilt without the user leaving — the widget's deep-link
+            // entry and a microphone-permission activity recreation both
+            // do this, which killed widget-started recordings a fraction
+            // of a second after they began. Real exits are covered:
+            // persistAndExit() (back button / BackHandler) stops the
+            // recording and attaches it to the idea before saving.
             viewModel.audioPlayer.stop()
         }
     }
+
+    // The Save button advertises transcription only when this save
+    // will actually queue some: transcription usable (master switch
+    // on + Groq key present — the same gate the save path applies)
+    // and at least one audio block whose toggle just switched on
+    // relative to the last synced state, which is exactly the
+    // condition saveIdea queues transcription on.
+    val syncedToggles = syncedBlocks
+        .filter { it.blockType == BlockType.AUDIO && !it.audioFilePath.isNullOrBlank() }
+        .associate { it.audioFilePath!! to it.transcriptionEnabled }
+    val transcriptionPending =
+        aiUiState.transcriptionEnabled && aiUiState.hasGroqKey &&
+            blocks.any { b ->
+                b.blockType == BlockType.AUDIO && b.transcriptionEnabled &&
+                    !b.audioFilePath.isNullOrBlank() &&
+                    syncedToggles[b.audioFilePath] != true
+            }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -291,13 +499,38 @@ fun IdeaEditorScreen(
                             )
                         }
                     }
+                    // When this save will queue a transcription, the Save
+                    // button keeps its "Save" label but lights up with a
+                    // coral-to-amber gradient (the mic and idea accents)
+                    // over a transparent container, with dark ink content
+                    // for contrast.
                     Button(
-                        onClick = { persistAndExit() },
+                        onClick = { persist() },
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        colors = if (transcriptionPending) {
+                            ButtonDefaults.buttonColors(
+                                containerColor = Color.Transparent,
+                                contentColor = Color(0xFF20130A)
+                            )
+                        } else {
+                            ButtonDefaults.buttonColors()
+                        },
                         modifier = Modifier
                             .padding(end = 12.dp)
                             .height(40.dp)
+                            .then(
+                                if (transcriptionPending) {
+                                    Modifier.background(
+                                        brush = Brush.horizontalGradient(
+                                            listOf(Color(0xFFE07A5F), Color(0xFFF5A623))
+                                        ),
+                                        shape = RoundedCornerShape(12.dp)
+                                    )
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .testTag("idea_editor_save_button")
                     ) {
                         Icon(
@@ -348,8 +581,9 @@ fun IdeaEditorScreen(
                                             audioDurationMs = recorded.durationMs
                                         )
                                     )
-                                    // Immediately add a fresh text block underneath for two-and-fro writing
-                                    blocks.add(EditableBlock(blockType = BlockType.TEXT, textContent = ""))
+                                    // No automatic text block after a recording:
+                                    // the audio stands on its own, and the user
+                                    // adds a text block themselves if they want one.
                                 }
                             },
                             onCancel = { viewModel.cancelRecordingAudio() }
@@ -381,12 +615,6 @@ fun IdeaEditorScreen(
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "+ Text Block",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
                             }
 
                             Button(
@@ -407,11 +635,21 @@ fun IdeaEditorScreen(
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Record Melody",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                            }
+
+                            OutlinedButton(
+                                onClick = { imagePickerLauncher.launch("image/*") },
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("add_image_block_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AddPhotoAlternate,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                         }
@@ -583,15 +821,14 @@ fun IdeaEditorScreen(
                 }
 
                 item(key = "blocks_section_label") {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 4.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
-                            text = "FREE-FLOWING LYRICS & MELODIES",
+                            text = "FREE-FLOWING LYRICS, MELODIES & IMAGES",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -701,6 +938,29 @@ fun IdeaEditorScreen(
                                 )
                             }
                         }
+                    } else if (block.blockType == BlockType.IMAGE) {
+                        ImageTileCard(
+                            modifier = Modifier.animateItem(),
+                            imagePath = block.imageFilePath,
+                            label = block.textContent,
+                            editable = true,
+                            onLabelChange = { updated ->
+                                blocks[index] = block.copy(textContent = updated)
+                            },
+                            onMoveUp = if (index > 0) {
+                                { Collections.swap(blocks, index, index - 1) }
+                            } else null,
+                            onMoveDown = if (index < blocks.lastIndex) {
+                                { Collections.swap(blocks, index, index + 1) }
+                            } else null,
+                            onDelete = {
+                                val removed = blocks.removeAt(index)
+                                viewModel.deleteImageFile(removed.imageFilePath)
+                                if (blocks.isEmpty()) {
+                                    blocks.add(EditableBlock(blockType = BlockType.TEXT, textContent = ""))
+                                }
+                            }
+                        )
                     } else {
                         AudioTileCard(
                             modifier = Modifier.animateItem(),
@@ -713,6 +973,10 @@ fun IdeaEditorScreen(
                             editable = true,
                             onCaptionChange = { updated ->
                                 blocks[index] = block.copy(textContent = updated)
+                            },
+                            transcriptionEnabled = block.transcriptionEnabled,
+                            onTranscriptionToggle = { enabled ->
+                                blocks[index] = block.copy(transcriptionEnabled = enabled)
                             },
                             onMoveUp = if (index > 0) {
                                 { Collections.swap(blocks, index, index - 1) }
@@ -742,7 +1006,7 @@ fun IdeaEditorScreen(
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             title = { Text("Delete this idea?") },
-            text = { Text("This will permanently remove the note and any melody recordings inside it from your phone.") },
+            text = { Text("This will permanently remove the note and any melody recordings or images inside it from your phone.") },
             confirmButton = {
                 TextButton(
                     onClick = {
